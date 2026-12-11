@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#090e17"/>
+      <stop offset="65%" stop-color="#1e293b"/>
+      <stop offset="100%" stop-color="#4b2517"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="720" fill="url(#sky)"/>
+  <text x="640" y="340" text-anchor="middle" font-family="Impact, sans-serif" font-size="96" font-weight="900" letter-spacing="8" fill="#fbbf24" stroke="#0f172a" stroke-width="8">TANK BATTLE 2D</text>
+  <text x="640" y="410" text-anchor="middle" font-family="sans-serif" font-size="28" font-weight="700" letter-spacing="4" fill="#e2e8f0">100 OFFLINE MISSIONS</text>
+</svg>

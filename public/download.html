@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="tg">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tank Battle 2D — Зеркашии лоиҳаи Android APK</title>
+    <style>
+      :root {
+        --bg: #0b1118;
+        --card: #17202d;
+        --border: #3a485c;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --gold: #fbbf24;
+        --green: #65a30d;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: radial-gradient(circle at 50% 20%, #1e293b 0%, var(--bg) 75%);
+        color: var(--text);
+        font-family: "Segoe UI", Roboto, system-ui, -apple-system, sans-serif;
+      }
+      .card {
+        width: min(620px, 100%);
+        background: var(--card);
+        border: 2px solid var(--border);
+        border-radius: 14px;
+        padding: 26px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 24px;
+        color: var(--gold);
+      }
+      p {
+        margin: 0 0 14px;
+        line-height: 1.55;
+        color: #cbd5e1;
+        font-size: 14px;
+      }
+      .notice {
+        padding: 12px 14px;
+        border-radius: 8px;
+        background: #101721;
+        border: 1px solid #334155;
+        font-size: 13px;
+        color: var(--muted);
+        margin-bottom: 18px;
+      }
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-bottom: 20px;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 13px 20px;
+        border-radius: 9px;
+        font-weight: 800;
+        font-size: 14px;
+        text-decoration: none;
+        color: #ffffff;
+        border: 2px solid #0f172a;
+      }
+      .btn-primary {
+        background: linear-gradient(180deg, #7ed321 0%, #4d9e0a 100%);
+        border-color: #365314;
+      }
+      .btn-secondary {
+        background: linear-gradient(180deg, #475569 0%, #334155 100%);
+        border-color: #1e293b;
+      }
+      h2 {
+        margin: 14px 0 8px;
+        font-size: 16px;
+        color: #f8fafc;
+      }
+      ol {
+        margin: 0;
+        padding-left: 20px;
+        font-size: 13px;
+        color: #cbd5e1;
+        line-height: 1.6;
+      }
+      code {
+        background: #0b1118;
+        padding: 2px 6px;
+        border-radius: 4px;
+        color: #a3e635;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <h1>Tank Battle 2D — Лоиҳаи омодаи Android</h1>
+      <p>
+        Архиви пурраи лоиҳаи Capacitor Android бо тамоми 100 миссия, графика, садо, мағоза ва
+        танзимоти воқеии Google AdMob (App ID, Banner, Rewarded, App Open) барои зеркашӣ омода аст.
+      </p>
+      <div class="notice">
+        Эзоҳ: Дар ин муҳити серверӣ компилятсияи Gradle барои тавлиди мустақими файли <code>app-debug.apk</code>
+        иҷро намешавад. Ин истинод <strong>архиви пурраи лоиҳаи Android (.zip)</strong>-ро бо скрипти
+        худкори <code>.github/workflows/build-apk.yml</code> зеркашӣ мекунад.
+      </div>
+      <div class="btn-row">
+        <a class="btn btn-primary" href="/tank-battle-2d-android-project.zip" download="tank-battle-2d-android-project.zip">
+          Зеркашӣ: tank-battle-2d-android-project.zip
+        </a>
+        <a class="btn btn-secondary" href="/">Кушодани бозӣ (Preview)</a>
+      </div>
+      <h2>Чӣ тавр файли <code>app-debug.apk</code> гиред:</h2>
+      <ol>
+        <li><strong>Бо GitHub (бе насби Android Studio):</strong> Архиви ZIP-ро кушоед, файлҳоро ба репозиторияи GitHub бор кунед, сипас ба бахши <em>Actions → Build Tank Battle 2D Android APK</em> рафта тугмаи <em>Run workflow</em>-ро пахш кунед. Пас аз ~3 дақиқа файли <code>app-debug.apk</code> барои зеркашӣ омода мешавад.</li>
+        <li><strong>Бо Android Studio дар компютер:</strong> Папкаи <code>android/</code>-ро кушоед, интизор шавед Gradle ҳамоҳанг шавад, сипас <em>Build → Build Bundle(s) / APK(s) → Build APK(s)</em>-ро интихоб кунед.</li>
+      </ol>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,6 @@
+{
+  "name": "Tank Battle 2D",
+  "description": "Offline 2D top-down tank battle shooter with 100 campaign missions, tank shop, achievements, and Capacitor Android APK support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
