@@ -19,3 +19,15 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Preserve Capacitor plugins & @PluginMethod reflection entry points
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keep @com.getcapacitor.annotation.CapacitorPlugin class * { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    @com.getcapacitor.PluginMethod public *;
+    @com.getcapacitor.PluginMethod protected *;
+}
+-keep class com.getcapacitor.community.admob.** { *; }
+-keep class com.google.android.libraries.ads.mobile.sdk.** { *; }
+-keep class com.google.android.ump.** { *; }
+

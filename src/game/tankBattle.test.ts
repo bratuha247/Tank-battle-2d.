@@ -21,6 +21,7 @@ import {
   ADMOB_CONFIG,
   APP_OPEN_MAX_AGE_MS,
   APP_OPEN_MIN_INTERVAL_MS,
+  formatAdError,
   shouldShowBannerOnScreen,
   isAppOpenAdFresh,
   canShowAppOpenAd,
@@ -181,4 +182,155 @@ test('App Open policy enforces 4h freshness, cooldowns, and blocks tutorial/game
     false
   );
   assert.equal(canShowAppOpenAd({ ...validBase, lastFullscreenAdClosedAt: now - 5000 }), false);
+});
+
+test('formatAdError produces clear diagnostic codes and hints', () => {
+  const noFill = formatAdError({ code: 3, message: 'No fill.' });
+  assert.equal(noFill.code, 3);
+  assert.ok(noFill.userMessage.includes('Code 3'));
+  assert.ok(noFill.userMessage.includes('No ad fill'));
+
+  const netErr = formatAdError({ code: 2, message: 'Network Error' });
+  assert.equal(netErr.code, 2);
+  assert.ok(netErr.userMessage.includes('Network error'));
+});
+
+test('AdManager handles UMP consent, AppOpen deduplication, banner resume size fallback, and SDK retry', async () => {
+  const listeners = new Map<string, Array<(arg?: unknown) => void>>();
+  let initCalls = 0;
+  let consentCalls = 0;
+  let consentFormCalls = 0;
+  let showBannerCalls = 0;
+  let resumeBannerCalls = 0;
+  let loadAppOpenCalls = 0;
+  let bannerSizeHeight = 0;
+  let resolveAppOpen: () => void = () => {};
+
+  const mockPlugin = {
+    addListener(name: string, fn: (arg?: unknown) => void) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name)!.push(fn);
+    },
+    async requestConsentInfo() {
+      consentCalls += 1;
+      return {
+        status: 'REQUIRED',
+        isConsentFormAvailable: true,
+        canRequestAds: false,
+        privacyOptionsRequirementStatus: 'REQUIRED',
+      };
+    },
+    async showConsentForm() {
+      consentFormCalls += 1;
+      return {
+        status: 'OBTAINED',
+        canRequestAds: true,
+        privacyOptionsRequirementStatus: 'REQUIRED',
+      };
+    },
+    async initialize() {
+      initCalls += 1;
+    },
+    async showBanner() {
+      showBannerCalls += 1;
+    },
+    async hideBanner() {},
+    async resumeBanner() {
+      resumeBannerCalls += 1;
+    },
+    async getBannerSize() {
+      return { width: 320, height: bannerSizeHeight };
+    },
+    async prepareRewardVideoAd() {},
+    async showRewardVideoAd() {},
+    async loadAppOpen() {
+      loadAppOpenCalls += 1;
+      return new Promise<void>((r) => {
+        resolveAppOpen = r;
+      });
+    },
+    async isAppOpenLoaded() {
+      return { value: true };
+    },
+    async showAppOpen() {},
+  };
+
+  const origWindow = (globalThis as { window?: unknown }).window;
+  const origNav = (globalThis as { navigator?: unknown }).navigator;
+  try {
+    (globalThis as { window: unknown }).window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        Plugins: { AdMob: mockPlugin },
+      },
+      addEventListener: () => {},
+    };
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { onLine: true },
+      configurable: true,
+    });
+
+    // Reset singleton state for controlled mock test
+    const mgr = ads as unknown as Record<string, unknown>;
+    mgr.initialized = false;
+    mgr.nativeAvailable = false;
+    mgr.listenersAttached = false;
+    mgr.consentChecked = false;
+    mgr.appOpenLoaded = false;
+    mgr.appOpenLoading = false;
+    mgr.appOpenLoadPromise = null;
+    mgr.bannerCreated = false;
+    mgr.bannerVisible = false;
+    mgr.bannerLoading = false;
+
+    assert.equal(ads.isNativeEnvironment(), true);
+    assert.equal(ads.hasNativeSdk(), false);
+
+    const p1 = ads.loadAppOpen();
+    const p2 = ads.loadAppOpen();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(consentCalls, 1);
+    assert.equal(consentFormCalls, 1);
+    assert.equal(initCalls, 1);
+    assert.equal(loadAppOpenCalls, 1);
+    assert.equal(ads.canShowPrivacyOptions(), true);
+
+    resolveAppOpen();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, true);
+    assert.equal(r2, true);
+
+    // Banner resumeBanner() with height=0 must reset and fall back to showBanner()
+    mgr.bannerCreated = true;
+    mgr.bannerVisible = false;
+    mgr.bannerLoading = false;
+    bannerSizeHeight = 0;
+    const prevShowCalls = showBannerCalls;
+    await ads.syncBannerForScreen('shop');
+    assert.equal(resumeBannerCalls, 1);
+    assert.equal(showBannerCalls, prevShowCalls + 1);
+  } finally {
+    // Restore global state & AdManager singleton so subsequent environments start clean
+    const mgr = ads as unknown as Record<string, unknown>;
+    mgr.initialized = false;
+    mgr.nativeAvailable = false;
+    mgr.listenersAttached = false;
+    mgr.consentChecked = false;
+    mgr.appOpenLoaded = false;
+    mgr.appOpenLoading = false;
+    mgr.appOpenLoadPromise = null;
+    mgr.bannerCreated = false;
+    mgr.bannerVisible = false;
+    mgr.bannerLoading = false;
+    clearTimeout(mgr.bannerRetryTimer as ReturnType<typeof setTimeout>);
+    clearTimeout(mgr.bannerWatchdogTimer as ReturnType<typeof setTimeout>);
+    clearTimeout(mgr.appOpenRetryTimer as ReturnType<typeof setTimeout>);
+    (globalThis as { window?: unknown }).window = origWindow;
+    if (origNav !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: origNav,
+        configurable: true,
+      });
+    }
+  }
 });

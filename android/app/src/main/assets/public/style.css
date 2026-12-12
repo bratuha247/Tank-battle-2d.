@@ -625,6 +625,14 @@ body,
   color: var(--tb-gold);
 }
 
+.tb-ad-ready-note {
+  color: #4ade80;
+}
+
+.tb-ad-error-note {
+  color: #fca5a5;
+}
+
 .tb-shop-grid {
   flex: 1;
   min-height: 0;
@@ -828,6 +836,13 @@ body,
   margin: 4px 0 0;
   font-size: 13px;
   color: var(--tb-muted);
+}
+
+.tb-setting-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .tb-about-box {

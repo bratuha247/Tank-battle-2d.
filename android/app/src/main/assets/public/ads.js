@@ -2,9 +2,10 @@
  * ads.js — Official Google AdMob SDK Integration (@capacitor-community/admob).
  *
  * Implements:
- * 1. Banner Ads (bottom of menus, automatically hidden during active gameplay)
- * 2. Rewarded Video Ads (Shop rewards + Mission Failed Revive, strict SDK earn verification)
- * 3. App Open Ads (on launch / foreground return, respecting 4h freshness & frequency rules)
+ * 1. UMP Consent Check (requestConsentInfo / showConsentForm / Privacy Options)
+ * 2. Banner Ads (bottom of menus, verified size & auto-retry, hidden during gameplay)
+ * 3. Rewarded Video Ads (Shop rewards + Mission Failed Revive, strict SDK earn verification)
+ * 4. App Open Ads (on launch / foreground return, respecting 4h freshness & frequency rules)
  *
  * OFFLINE & POLICY SAFE:
  * - Zero test IDs in configuration (IS_TESTING: false).
@@ -39,6 +40,42 @@ export const MENU_BANNER_SCREENS = new Set([
   'achievements',
   'settings',
 ]);
+
+/** Pure helper: Formats Google AdMob / Capacitor plugin errors into user-actionable diagnostics. */
+export function formatAdError(err, fallback = 'Ad unavailable right now.') {
+  if (!err) {
+    return { code: null, message: fallback, userMessage: fallback };
+  }
+  const rawCode = err.code !== undefined && err.code !== null ? Number(err.code) : null;
+  const code = Number.isFinite(rawCode) ? rawCode : null;
+  const message = String(err.message || err.errorMessage || err.toString() || fallback).trim();
+
+  let hint = '';
+  if (code === 0) {
+    hint = 'Internal AdMob error — verify Play Services & internet connection.';
+  } else if (code === 1) {
+    hint = 'Invalid ad request or Ad Unit configuration.';
+  } else if (code === 2) {
+    hint = 'Network error — check internet or disable Private DNS / ad-blocker.';
+  } else if (code === 3) {
+    hint = 'No ad fill right now (normal for new AdMob units or limited inventory).';
+  } else if (code === 8) {
+    hint = 'Invalid AdMob App ID configuration.';
+  }
+
+  const codePrefix = code !== null ? `Code ${code}` : '';
+  const userMessage = hint
+    ? `${codePrefix ? `${codePrefix}: ` : ''}${hint}`
+    : codePrefix
+      ? `${codePrefix}: ${message || fallback}`
+      : message || fallback;
+
+  return {
+    code,
+    message: message || fallback,
+    userMessage,
+  };
+}
 
 /** Pure helper: Banner is permitted only on menu screens, never during loading or gameplay. */
 export function shouldShowBannerOnScreen(screenName) {
@@ -122,6 +159,16 @@ export function createRewardedSessionTracker() {
   };
 }
 
+function withTimeout(promise, ms, label = 'Operation timed out') {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(label)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 class AdManager {
   constructor() {
     this.initialized = false;
@@ -130,11 +177,29 @@ class AdManager {
     this.listenersAttached = false;
     this.onlineListenersAttached = false;
 
+    // Consent (Google UMP)
+    this.consentChecked = false;
+    this.consentStatus = 'UNKNOWN';
+    this.canRequestAds = true;
+    this.privacyOptionsRequired = false;
+
+    // Diagnostics
+    this.lastInitError = null;
+    this.lastConsentError = null;
+    this.lastBannerError = null;
+    this.lastRewardedError = null;
+    this.lastAppOpenError = null;
+
+    // Banner state
     this.currentScreen = 'loading';
     this.bannerCreated = false;
     this.bannerVisible = false;
     this.bannerLoading = false;
     this.bannerHeightPx = 0;
+    this.bannerRetryCount = 0;
+    this.bannerRetryTimer = null;
+    this.bannerWatchdogTimer = null;
+    this.bannerUseStandardFallback = false;
 
     // Rewarded state
     this.rewardedLoaded = false;
@@ -152,6 +217,8 @@ class AdManager {
     this.lastAppOpenShownAt = 0;
     this.lastFullscreenAdClosedAt = 0;
     this.appOpenLoadPromise = null;
+    this.appOpenRetryCount = 0;
+    this.appOpenRetryTimer = null;
 
     // Subscribers & audio/lifecycle hooks
     this.subscribers = new Set();
@@ -185,6 +252,11 @@ class AdManager {
   getPlugin() {
     if (typeof window === 'undefined') return null;
     return window.Capacitor?.Plugins?.AdMob || null;
+  }
+
+  isNativeEnvironment() {
+    if (typeof window === 'undefined') return false;
+    return Boolean(this.getPlugin() || window.Capacitor?.isNativePlatform?.());
   }
 
   hasNativeSdk() {
@@ -222,12 +294,22 @@ class AdManager {
     );
   }
 
+  canShowPrivacyOptions() {
+    return Boolean(this.getPlugin() && this.privacyOptionsRequired);
+  }
+
   getStatusSnapshot() {
     return {
+      nativeEnvironment: this.isNativeEnvironment(),
       initialized: this.initialized,
       nativeAvailable: this.nativeAvailable,
       online: this.isOnline(),
+      consentStatus: this.consentStatus,
+      canRequestAds: this.canRequestAds,
+      privacyOptionsRequired: this.privacyOptionsRequired,
+      bannerCreated: this.bannerCreated,
       bannerVisible: this.bannerVisible,
+      bannerLoading: this.bannerLoading,
       bannerHeightPx: this.bannerHeightPx,
       rewardedState: this.rewardedState,
       rewardedLoaded: this.rewardedLoaded,
@@ -236,6 +318,77 @@ class AdManager {
       appOpenLoaded: this.appOpenLoaded,
       appOpenLoading: this.appOpenLoading,
       appOpenShowing: this.appOpenShowing,
+      lastInitError: this.lastInitError,
+      lastConsentError: this.lastConsentError,
+      lastBannerError: this.lastBannerError,
+      lastRewardedError: this.lastRewardedError,
+      lastAppOpenError: this.lastAppOpenError,
+    };
+  }
+
+  getDiagnosticSummary() {
+    if (!this.isNativeEnvironment()) {
+      return {
+        environment: 'Browser Preview',
+        sdk: 'Not in Android APK',
+        consent: 'N/A',
+        banner: 'Requires Android APK',
+        rewarded: 'Requires Android APK',
+        appOpen: 'Requires Android APK',
+      };
+    }
+    if (!this.isOnline()) {
+      return {
+        environment: 'Android APK (Offline)',
+        sdk: this.nativeAvailable ? 'Initialized' : 'Waiting for internet',
+        consent: this.consentStatus,
+        banner: 'Offline',
+        rewarded: 'Offline',
+        appOpen: this.appOpenLoaded ? 'Cached' : 'Offline',
+      };
+    }
+
+    const sdk = this.nativeAvailable
+      ? 'Initialized'
+      : this.lastInitError
+        ? `Failed (${this.lastInitError.userMessage})`
+        : 'Initializing...';
+
+    const banner = this.bannerVisible
+      ? `Visible (${this.bannerHeightPx}px)`
+      : this.bannerLoading
+        ? 'Loading...'
+        : this.lastBannerError
+          ? this.lastBannerError.userMessage
+          : shouldShowBannerOnScreen(this.currentScreen)
+            ? 'Pending'
+            : 'Hidden in battle';
+
+    const rewarded = this.rewardedLoaded
+      ? 'Ready'
+      : this.rewardedLoading
+        ? 'Loading...'
+        : this.lastRewardedError
+          ? this.lastRewardedError.userMessage
+          : 'Not loaded yet';
+
+    const appOpen = this.appOpenShowing
+      ? 'Showing'
+      : this.appOpenLoaded
+        ? 'Ready'
+        : this.appOpenLoading
+          ? 'Loading...'
+          : this.lastAppOpenError
+            ? this.lastAppOpenError.userMessage
+            : 'Not loaded yet';
+
+    return {
+      environment: 'Android APK',
+      sdk,
+      consent: `${this.consentStatus} (${this.canRequestAds ? 'Ads allowed' : 'Restricted'})`,
+      banner,
+      rewarded,
+      appOpen,
     };
   }
 
@@ -244,6 +397,8 @@ class AdManager {
     this.onlineListenersAttached = true;
 
     window.addEventListener('online', () => {
+      this.bannerRetryCount = 0;
+      this.appOpenRetryCount = 0;
       this.notifyStateChange();
       this.ensureInitialized().then((ok) => {
         if (!ok) return;
@@ -258,6 +413,8 @@ class AdManager {
     });
 
     window.addEventListener('offline', () => {
+      clearTimeout(this.bannerRetryTimer);
+      clearTimeout(this.appOpenRetryTimer);
       this.bannerVisible = false;
       this.setBannerHeight(0);
       if (this.bannerCreated) {
@@ -268,14 +425,86 @@ class AdManager {
     });
   }
 
+  async ensureConsent(plugin) {
+    if (!plugin || typeof plugin.requestConsentInfo !== 'function') {
+      this.consentChecked = true;
+      this.canRequestAds = true;
+      return true;
+    }
+
+    if (this.consentChecked && this.canRequestAds) {
+      return true;
+    }
+
+    if (!this.isOnline()) {
+      return this.canRequestAds;
+    }
+
+    try {
+      this.lastConsentError = null;
+      const info = await withTimeout(
+        plugin.requestConsentInfo({ tagForUnderAgeOfConsent: false }),
+        4500,
+        'Consent check timed out'
+      );
+
+      this.consentChecked = true;
+      this.consentStatus = info?.status || 'UNKNOWN';
+      this.canRequestAds = info?.canRequestAds !== false;
+      this.privacyOptionsRequired = info?.privacyOptionsRequirementStatus === 'REQUIRED';
+
+      if (
+        info?.isConsentFormAvailable &&
+        info?.status === 'REQUIRED' &&
+        typeof plugin.showConsentForm === 'function'
+      ) {
+        const formRes = await plugin.showConsentForm();
+        this.consentStatus = formRes?.status || this.consentStatus;
+        this.canRequestAds = formRes?.canRequestAds !== false;
+        this.privacyOptionsRequired = formRes?.privacyOptionsRequirementStatus === 'REQUIRED';
+      }
+      return this.canRequestAds;
+    } catch (err) {
+      // Non-fatal: e.g. if publisher has not published a UMP GDPR form yet or request timed out.
+      // AdMob SDK itself will still apply regional defaults instead of blocking initialization.
+      this.consentChecked = true;
+      this.lastConsentError = formatAdError(err, 'Consent info unavailable.');
+      this.canRequestAds = true;
+      return true;
+    }
+  }
+
+  async showPrivacyOptionsForm() {
+    const plugin = this.getPlugin();
+    if (!plugin || typeof plugin.showPrivacyOptionsForm !== 'function') {
+      return { ok: false, reason: 'Privacy options form is only available in the Android APK.' };
+    }
+    try {
+      await plugin.showPrivacyOptionsForm();
+      if (typeof plugin.requestConsentInfo === 'function') {
+        this.consentChecked = false;
+        await this.ensureConsent(plugin);
+      }
+      this.notifyStateChange();
+      return { ok: true };
+    } catch (err) {
+      const formatted = formatAdError(err, 'Could not open privacy options.');
+      this.lastConsentError = formatted;
+      this.notifyStateChange();
+      return { ok: false, reason: formatted.userMessage };
+    }
+  }
+
   async ensureInitialized() {
-    if (this.initialized) return this.nativeAvailable;
+    if (this.initialized && this.nativeAvailable) return true;
+    if (this.initialized && !this.getPlugin()) return false;
     return this.initialize();
   }
 
   async initialize() {
     this.attachConnectivityListeners();
-    if (this.initialized) return this.nativeAvailable;
+    if (this.initialized && this.nativeAvailable) return true;
+    if (this.initialized && !this.getPlugin()) return false;
     if (this.initializePromise) return this.initializePromise;
 
     const plugin = this.getPlugin();
@@ -289,17 +518,23 @@ class AdManager {
 
     this.initializePromise = (async () => {
       try {
+        this.lastInitError = null;
+        this.attachListeners(plugin);
+
+        // Run UMP consent check before initializing MobileAds / requesting ads
+        await this.ensureConsent(plugin);
+
         await plugin.initialize({
           requestTrackingAuthorization: false,
           testingDevices: [],
           initializeForTesting: ADMOB_CONFIG.IS_TESTING,
         });
+
         this.nativeAvailable = true;
         this.initialized = true;
-        this.attachListeners(plugin);
         this.notifyStateChange();
 
-        if (this.isOnline()) {
+        if (this.isOnline() && this.canRequestAds) {
           this.preloadRewarded().catch(() => {});
           this.loadAppOpen().catch(() => {});
           if (shouldShowBannerOnScreen(this.currentScreen)) {
@@ -307,11 +542,12 @@ class AdManager {
           }
         }
         return true;
-      } catch {
+      } catch (err) {
         this.initialized = false;
         this.nativeAvailable = false;
         this.rewardedLoaded = false;
         this.rewardedState = 'unavailable';
+        this.lastInitError = formatAdError(err, 'AdMob SDK failed to initialize.');
         this.notifyStateChange();
         return false;
       } finally {
@@ -322,14 +558,44 @@ class AdManager {
     return this.initializePromise;
   }
 
+  async retryAllAds() {
+    this.bannerRetryCount = 0;
+    this.appOpenRetryCount = 0;
+    this.lastInitError = null;
+    this.lastBannerError = null;
+    this.lastRewardedError = null;
+    this.lastAppOpenError = null;
+
+    if (!this.nativeAvailable) {
+      this.initialized = false;
+    }
+    const ok = await this.ensureInitialized();
+    if (!ok) return false;
+
+    const tasks = [
+      this.preloadRewarded().catch(() => false),
+      this.loadAppOpen().catch(() => false),
+    ];
+    if (shouldShowBannerOnScreen(this.currentScreen)) {
+      tasks.push(this.syncBannerForScreen(this.currentScreen).catch(() => {}));
+    }
+    await Promise.all(tasks);
+    this.notifyStateChange();
+    return true;
+  }
+
   attachListeners(plugin) {
     if (this.listenersAttached || typeof plugin.addListener !== 'function') return;
     this.listenersAttached = true;
 
     // ---- Banner Events ----
     plugin.addListener('bannerAdLoaded', () => {
+      clearTimeout(this.bannerWatchdogTimer);
+      clearTimeout(this.bannerRetryTimer);
       this.bannerLoading = false;
       this.bannerCreated = true;
+      this.bannerRetryCount = 0;
+      this.lastBannerError = null;
       if (!shouldShowBannerOnScreen(this.currentScreen) || this.isAnyFullscreenAdShowing()) {
         this.hideBanner().catch(() => {});
       } else {
@@ -338,12 +604,18 @@ class AdManager {
       this.notifyStateChange();
     });
 
-    plugin.addListener('bannerAdFailedToLoad', () => {
+    plugin.addListener('bannerAdFailedToLoad', (err) => {
+      clearTimeout(this.bannerWatchdogTimer);
       this.bannerLoading = false;
       this.bannerCreated = false;
       this.bannerVisible = false;
       this.setBannerHeight(0);
+      this.lastBannerError = formatAdError(err, 'Banner ad failed to load.');
+      if (this.lastBannerError.code === 1) {
+        this.bannerUseStandardFallback = true;
+      }
       this.notifyStateChange();
+      this.scheduleBannerRetry();
     });
 
     plugin.addListener('bannerAdSizeChanged', (size) => {
@@ -353,6 +625,8 @@ class AdManager {
         shouldShowBannerOnScreen(this.currentScreen) &&
         !this.isAnyFullscreenAdShowing()
       ) {
+        clearTimeout(this.bannerWatchdogTimer);
+        this.bannerLoading = false;
         this.bannerCreated = true;
         this.bannerVisible = true;
         this.setBannerHeight(h);
@@ -370,13 +644,15 @@ class AdManager {
     plugin.addListener('onRewardedVideoAdLoaded', () => {
       this.rewardedLoading = false;
       this.rewardedLoaded = true;
+      this.lastRewardedError = null;
       if (!this.rewardedInFlight) this.rewardedState = 'ready';
       this.notifyStateChange();
     });
 
-    plugin.addListener('onRewardedVideoAdFailedToLoad', () => {
+    plugin.addListener('onRewardedVideoAdFailedToLoad', (err) => {
       this.rewardedLoading = false;
       this.rewardedLoaded = false;
+      this.lastRewardedError = formatAdError(err, 'Rewarded ad failed to load.');
       if (!this.rewardedInFlight) this.rewardedState = 'unavailable';
       this.notifyStateChange();
     });
@@ -403,24 +679,31 @@ class AdManager {
     plugin.addListener('onRewardedVideoAdFailedToShow', (err) => {
       this.rewardedLoaded = false;
       this.lastFullscreenAdClosedAt = Date.now();
+      const formatted = formatAdError(err, 'Failed to show rewarded ad.');
+      this.lastRewardedError = formatted;
       if (this.activeRewardSession) {
-        this.activeRewardSession.onFailedToShow(err?.message || 'Failed to show rewarded ad.');
+        this.activeRewardSession.onFailedToShow(formatted.userMessage);
       }
     });
 
     // ---- App Open Events ----
     plugin.addListener('appOpenAdLoaded', () => {
+      clearTimeout(this.appOpenRetryTimer);
       this.appOpenLoading = false;
       this.appOpenLoaded = true;
       this.appOpenLoadedAt = Date.now();
+      this.appOpenRetryCount = 0;
+      this.lastAppOpenError = null;
       this.notifyStateChange();
     });
 
-    plugin.addListener('appOpenAdFailedToLoad', () => {
+    plugin.addListener('appOpenAdFailedToLoad', (err) => {
       this.appOpenLoading = false;
       this.appOpenLoaded = false;
       this.appOpenLoadedAt = 0;
+      this.lastAppOpenError = formatAdError(err, 'App Open ad failed to load.');
       this.notifyStateChange();
+      this.scheduleAppOpenRetry();
     });
 
     plugin.addListener('appOpenAdOpened', () => {
@@ -444,10 +727,11 @@ class AdManager {
       }
     });
 
-    plugin.addListener('appOpenAdFailedToShow', () => {
+    plugin.addListener('appOpenAdFailedToShow', (err) => {
       this.appOpenShowing = false;
       this.appOpenLoaded = false;
       this.appOpenLoadedAt = 0;
+      this.lastAppOpenError = formatAdError(err, 'App Open ad failed to show.');
       this.lifecycleHooks.onAdResumeAudio?.();
       this.syncBannerForScreen(this.currentScreen).catch(() => {});
       this.notifyStateChange();
@@ -455,6 +739,27 @@ class AdManager {
   }
 
   /* ==================== BANNER ADS ==================== */
+
+  scheduleBannerRetry() {
+    clearTimeout(this.bannerRetryTimer);
+    if (!this.isOnline() || !this.getPlugin() || !this.canRequestAds) return;
+    if (!shouldShowBannerOnScreen(this.currentScreen) || this.isAnyFullscreenAdShowing()) return;
+    if (this.bannerRetryCount >= 3) return;
+
+    this.bannerRetryCount += 1;
+    const delayMs = 10000 * this.bannerRetryCount;
+    this.bannerRetryTimer = setTimeout(() => {
+      if (
+        this.isOnline() &&
+        shouldShowBannerOnScreen(this.currentScreen) &&
+        !this.isAnyFullscreenAdShowing() &&
+        !this.bannerCreated &&
+        !this.bannerLoading
+      ) {
+        this.syncBannerForScreen(this.currentScreen).catch(() => {});
+      }
+    }, delayMs);
+  }
 
   setBannerHeight(px) {
     const height = Math.max(0, Math.ceil(Number(px) || 0));
@@ -466,8 +771,14 @@ class AdManager {
   }
 
   async syncBannerForScreen(screenName) {
+    const prevScreen = this.currentScreen;
     this.currentScreen = screenName || 'intro';
+    if (prevScreen !== this.currentScreen && shouldShowBannerOnScreen(this.currentScreen)) {
+      this.bannerRetryCount = 0;
+    }
+
     if (!shouldShowBannerOnScreen(this.currentScreen) || this.isAnyFullscreenAdShowing()) {
+      clearTimeout(this.bannerRetryTimer);
       await this.hideBanner();
       return;
     }
@@ -479,7 +790,12 @@ class AdManager {
     }
 
     const ready = await this.ensureInitialized();
-    if (!ready || !shouldShowBannerOnScreen(this.currentScreen) || this.isAnyFullscreenAdShowing()) {
+    if (
+      !ready ||
+      !this.canRequestAds ||
+      !shouldShowBannerOnScreen(this.currentScreen) ||
+      this.isAnyFullscreenAdShowing()
+    ) {
       await this.hideBanner();
       return;
     }
@@ -488,31 +804,61 @@ class AdManager {
       if (this.bannerCreated) {
         if (!this.bannerVisible) {
           await plugin.resumeBanner();
-          this.bannerVisible = true;
-          this.notifyStateChange();
+          if (typeof plugin.getBannerSize === 'function') {
+            const size = await plugin.getBannerSize().catch(() => null);
+            const h = Math.max(0, Math.round(Number(size?.height) || 0));
+            if (h > 0) {
+              this.bannerVisible = true;
+              this.setBannerHeight(h);
+              this.notifyStateChange();
+              return;
+            }
+            // Native banner view was destroyed or failed while hidden; recreate cleanly
+            this.bannerCreated = false;
+            this.bannerVisible = false;
+            this.setBannerHeight(0);
+          } else {
+            this.bannerVisible = true;
+            this.notifyStateChange();
+            return;
+          }
+        } else {
+          return;
         }
-        return;
       }
 
       if (this.bannerLoading) return;
       this.bannerLoading = true;
+      this.lastBannerError = null;
+      clearTimeout(this.bannerWatchdogTimer);
+      this.bannerWatchdogTimer = setTimeout(() => {
+        if (this.bannerLoading) {
+          this.bannerLoading = false;
+          this.notifyStateChange();
+        }
+      }, 20000);
+
       await plugin.showBanner({
         adId: ADMOB_CONFIG.BANNER_ID,
-        adSize: 'ADAPTIVE_BANNER',
+        adSize: this.bannerUseStandardFallback ? 'BANNER' : 'ADAPTIVE_BANNER',
         position: 'BOTTOM_CENTER',
         margin: 0,
         isTesting: ADMOB_CONFIG.IS_TESTING,
         npa: false,
       });
-      this.bannerCreated = true;
+
       if (!shouldShowBannerOnScreen(this.currentScreen) || this.isAnyFullscreenAdShowing()) {
         await this.hideBanner();
       }
-    } catch {
+    } catch (err) {
+      clearTimeout(this.bannerWatchdogTimer);
       this.bannerLoading = false;
+      this.bannerCreated = false;
       this.bannerVisible = false;
       this.setBannerHeight(0);
+      this.lastBannerError = formatAdError(err, 'Banner ad failed to display.');
       this.notifyStateChange();
+      this.scheduleBannerRetry();
     }
   }
 
@@ -556,6 +902,19 @@ class AdManager {
       return false;
     }
 
+    if (!this.canRequestAds) {
+      this.rewardedLoaded = false;
+      this.rewardedLoading = false;
+      this.rewardedState = 'unavailable';
+      this.lastRewardedError = {
+        code: null,
+        message: 'Ad consent required.',
+        userMessage: 'Please review Ad Privacy Options in Settings before viewing ads.',
+      };
+      this.notifyStateChange();
+      return false;
+    }
+
     if (this.rewardedLoaded) {
       this.rewardedState = 'ready';
       return true;
@@ -567,6 +926,7 @@ class AdManager {
 
     this.rewardedLoading = true;
     this.rewardedState = 'loading';
+    this.lastRewardedError = null;
     this.notifyStateChange();
 
     this.rewardedPreparePromise = (async () => {
@@ -578,12 +938,14 @@ class AdManager {
         });
         this.rewardedLoaded = true;
         this.rewardedLoading = false;
+        this.lastRewardedError = null;
         if (!this.rewardedInFlight) this.rewardedState = 'ready';
         this.notifyStateChange();
         return true;
-      } catch {
+      } catch (err) {
         this.rewardedLoaded = false;
         this.rewardedLoading = false;
+        this.lastRewardedError = formatAdError(err, 'Rewarded ad failed to load.');
         if (!this.rewardedInFlight) this.rewardedState = 'unavailable';
         this.notifyStateChange();
         return false;
@@ -627,7 +989,15 @@ class AdManager {
         this.rewardedState = 'unavailable';
         return {
           rewarded: false,
-          reason: 'AdMob SDK could not be initialized.',
+          reason: this.lastInitError?.userMessage || 'AdMob SDK could not be initialized.',
+        };
+      }
+
+      if (!this.canRequestAds) {
+        this.rewardedState = 'unavailable';
+        return {
+          rewarded: false,
+          reason: 'Ad consent required. Open Settings -> Ad Privacy Options.',
         };
       }
 
@@ -637,7 +1007,9 @@ class AdManager {
           this.rewardedState = 'unavailable';
           return {
             rewarded: false,
-            reason: 'Rewarded ad failed to load. Please try again later.',
+            reason:
+              this.lastRewardedError?.userMessage ||
+              'Rewarded ad failed to load. Please try again later.',
           };
         }
       }
@@ -728,7 +1100,7 @@ class AdManager {
               if (!settled) {
                 const msg =
                   err?.message && !String(err.message).includes('REWARDED_AD_CANCELLED')
-                    ? err.message
+                    ? formatAdError(err, 'Rewarded ad failed to show.').userMessage
                     : 'Ad dismissed before reward was earned.';
                 finalize({ rewarded: false, reason: msg });
               }
@@ -744,13 +1116,26 @@ class AdManager {
       this.lifecycleHooks.onAdResumeAudio?.();
       this.syncBannerForScreen(this.currentScreen).catch(() => {});
       this.notifyStateChange();
-      if (this.isOnline()) {
+      if (this.isOnline() && this.canRequestAds) {
         this.preloadRewarded().catch(() => {});
       }
     }
   }
 
   /* ==================== APP OPEN ADS ==================== */
+
+  scheduleAppOpenRetry() {
+    clearTimeout(this.appOpenRetryTimer);
+    if (!this.isOnline() || !this.getPlugin() || !this.canRequestAds) return;
+    if (this.appOpenRetryCount >= 2) return;
+
+    this.appOpenRetryCount += 1;
+    this.appOpenRetryTimer = setTimeout(() => {
+      if (this.isOnline() && !this.appOpenLoaded && !this.appOpenLoading && !this.appOpenShowing) {
+        this.loadAppOpen().catch(() => {});
+      }
+    }, 20000);
+  }
 
   async loadAppOpen() {
     if (!this.isOnline()) {
@@ -762,19 +1147,20 @@ class AdManager {
     if (!plugin) return false;
 
     const ready = await this.ensureInitialized();
-    if (!ready) return false;
+    if (!ready || !this.canRequestAds) return false;
 
     if (this.appOpenLoaded && isAppOpenAdFresh(this.appOpenLoadedAt)) {
       return true;
     }
-    if (this.appOpenShowing || this.appOpenLoading) {
-      return false;
-    }
     if (this.appOpenLoadPromise) {
       return this.appOpenLoadPromise;
     }
+    if (this.appOpenShowing || this.appOpenLoading) {
+      return false;
+    }
 
     this.appOpenLoading = true;
+    this.lastAppOpenError = null;
     this.notifyStateChange();
 
     this.appOpenLoadPromise = (async () => {
@@ -785,13 +1171,17 @@ class AdManager {
         this.appOpenLoaded = true;
         this.appOpenLoadedAt = Date.now();
         this.appOpenLoading = false;
+        this.appOpenRetryCount = 0;
+        this.lastAppOpenError = null;
         this.notifyStateChange();
         return true;
-      } catch {
+      } catch (err) {
         this.appOpenLoaded = false;
         this.appOpenLoadedAt = 0;
         this.appOpenLoading = false;
+        this.lastAppOpenError = formatAdError(err, 'App Open ad failed to load.');
         this.notifyStateChange();
+        this.scheduleAppOpenRetry();
         return false;
       } finally {
         this.appOpenLoadPromise = null;
@@ -812,14 +1202,14 @@ class AdManager {
     if (this.appOpenLoaded && !isAppOpenAdFresh(this.appOpenLoadedAt, now)) {
       this.appOpenLoaded = false;
       this.appOpenLoadedAt = 0;
-      if (this.isOnline()) {
+      if (this.isOnline() && this.canRequestAds) {
         this.loadAppOpen().catch(() => {});
       }
       return false;
     }
 
     const allowed = canShowAppOpenAd({
-      hasNativeSdk: this.hasNativeSdk(),
+      hasNativeSdk: this.hasNativeSdk() && this.canRequestAds,
       initialized: this.initialized,
       isOnline: this.isOnline(),
       screen,
@@ -836,7 +1226,13 @@ class AdManager {
     });
 
     if (!allowed) {
-      if (this.hasNativeSdk() && this.isOnline() && !this.appOpenLoaded && !this.appOpenLoading) {
+      if (
+        this.hasNativeSdk() &&
+        this.canRequestAds &&
+        this.isOnline() &&
+        !this.appOpenLoaded &&
+        !this.appOpenLoading
+      ) {
         this.loadAppOpen().catch(() => {});
       }
       return false;
@@ -861,10 +1257,11 @@ class AdManager {
 
       await plugin.showAppOpen({ adId: ADMOB_CONFIG.APP_OPEN_ID });
       return true;
-    } catch {
+    } catch (err) {
       this.appOpenShowing = false;
       this.appOpenLoaded = false;
       this.appOpenLoadedAt = 0;
+      this.lastAppOpenError = formatAdError(err, 'App Open ad failed to show.');
       this.lifecycleHooks.onAdResumeAudio?.();
       this.syncBannerForScreen(this.currentScreen).catch(() => {});
       this.notifyStateChange();

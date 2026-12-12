@@ -192,6 +192,7 @@ export function bootTankBattleGame(rootElement) {
   };
 
   const isFirstTimeTutorial = () =>
+    !saveData.stats?.firstLaunchCompleted &&
     (saveData.stats?.totalMissionsWon || 0) === 0 &&
     (saveData.unlockedMission || 1) <= 1 &&
     Object.keys(saveData.stars || {}).length === 0;
@@ -472,14 +473,21 @@ export function bootTankBattleGame(rootElement) {
       if (pct >= 100) {
         clearInterval(loadTimer);
         setTimeout(async () => {
-          if (ads.getPlugin() && ads.isOnline() && !isFirstTimeTutorial()) {
+          const skipInitialAppOpen = isFirstTimeTutorial();
+          if (ads.getPlugin() && ads.isOnline() && !skipInitialAppOpen) {
             await Promise.race([
-              ads.ensureInitialized().then(() => (ads.appOpenLoadPromise || Promise.resolve())),
-              new Promise((r) => setTimeout(r, 350)),
+              ads.ensureInitialized().then((ok) => (ok ? ads.loadAppOpen() : false)),
+              new Promise((r) => setTimeout(r, 2200)),
             ]).catch(() => {});
           }
           ui.showScreen('intro');
-          tryShowAppOpenAd();
+          if (skipInitialAppOpen) {
+            saveData.stats.firstLaunchCompleted = true;
+            saveData = persistSaveData(saveData);
+            ui.saveData = saveData;
+          } else {
+            tryShowAppOpenAd();
+          }
         }, 60);
       }
     }, 50);

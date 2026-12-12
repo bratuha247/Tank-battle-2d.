@@ -52,6 +52,7 @@ export function createDefaultSave() {
       fastestWinSeconds: 9999,
       untouchableWins: 0,
       fullHpWins: 0,
+      firstLaunchCompleted: false,
     },
     achievements: {
       claimed: [],

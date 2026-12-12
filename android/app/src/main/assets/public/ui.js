@@ -92,6 +92,9 @@ export class GameUI {
       if (this.currentScreen === 'shop') {
         this.renderShopAdStrip();
       }
+      if (this.currentScreen === 'settings') {
+        this.renderSettings();
+      }
       if (
         this.currentScreen === 'gameplay' &&
         this.lastMissionResult &&
@@ -568,7 +571,20 @@ export class GameUI {
     this.refreshCurrencyBadges();
     ads.syncBannerForScreen(name).catch(() => {});
     if (name === 'missionMap') this.renderMissionMap();
-    if (name === 'shop') this.renderShop();
+    if (name === 'shop') {
+      if (ads.isNativeEnvironment() && ads.isOnline() && !ads.rewardedLoaded && !ads.isRewardedLoading()) {
+        ads
+          .ensureInitialized()
+          .then((ok) => {
+            if (ok && !ads.rewardedLoaded && !ads.isRewardedLoading()) {
+              return ads.preloadRewarded();
+            }
+            return false;
+          })
+          .catch(() => {});
+      }
+      this.renderShop();
+    }
     if (name === 'achievements') this.renderAchievements();
     if (name === 'settings') this.renderSettings();
   }
@@ -1000,7 +1016,7 @@ export class GameUI {
     if (!strip) return;
 
     const online = ads.isOnline();
-    const nativeSdk = ads.hasNativeSdk();
+    const nativeEnv = ads.isNativeEnvironment();
     const isBusy = this.adClaimLock || ads.rewardedInFlight || ads.isRewardedLoading();
 
     const coinCd = ads.getRemainingCooldownMs(this.saveData.cooldowns.adCoinsAt, AD_COOLDOWNS_MS.BONUS_COINS);
@@ -1023,15 +1039,35 @@ export class GameUI {
     if (!online) {
       statusNote =
         '<span class="tb-offline-note">Offline Mode — Connect to the internet to watch rewarded ads. All gameplay &amp; shop items work 100% offline.</span>';
-    } else if (!nativeSdk) {
+    } else if (!nativeEnv) {
       statusNote =
         '<span class="tb-offline-note">Browser Preview — Real Google AdMob rewarded ads require the installed Android APK.</span>';
     } else if (isBusy) {
       statusNote =
         `<span class="tb-offline-note tb-ad-loading-note">${spinner} Loading Google AdMob rewarded video...</span>`;
+    } else if (!ads.initialized || !ads.nativeAvailable) {
+      if (ads.lastInitError) {
+        statusNote =
+          `<span class="tb-offline-note tb-ad-error-note">AdMob SDK Error: ${ads.lastInitError.userMessage} Tap a button to retry.</span>`;
+      } else {
+        statusNote =
+          `<span class="tb-offline-note tb-ad-loading-note">${spinner} Initializing Google AdMob SDK...</span>`;
+      }
+    } else if (!ads.canRequestAds) {
+      statusNote =
+        '<span class="tb-offline-note tb-ad-error-note">Ad consent required. Open Settings &rarr; Privacy Options.</span>';
+    } else if (ads.rewardedLoaded) {
+      statusNote =
+        '<span class="tb-offline-note tb-ad-ready-note">AdMob Rewarded Ad Ready — Tap any reward button to watch.</span>';
+    } else if (ads.lastRewardedError) {
+      statusNote =
+        `<span class="tb-offline-note tb-ad-error-note">AdMob Notice (${ads.lastRewardedError.userMessage}) Tap a button to retry.</span>`;
+    } else {
+      statusNote =
+        '<span class="tb-offline-note">Tap any reward button to load and watch an AdMob video ad.</span>';
     }
 
-    const disableAds = !online || !nativeSdk || isBusy;
+    const disableAds = !online || !nativeEnv || isBusy;
 
     strip.innerHTML = `
       <div class="tb-ad-strip-buttons">
@@ -1234,6 +1270,9 @@ export class GameUI {
   /* ---- SETTINGS ---- */
   renderSettings() {
     const s = this.saveData.settings;
+    const diag = ads.getDiagnosticSummary();
+    const isNative = ads.isNativeEnvironment();
+    const showPrivacyBtn = ads.canShowPrivacyOptions();
     const container = this.q('#settings-content');
     container.innerHTML = `
       <div class="tb-settings-card">
@@ -1257,6 +1296,16 @@ export class GameUI {
             <p>Android tactile feedback on heavy impacts and explosions</p>
           </div>
           <button id="tog-vib" class="tb-btn ${s.vibration ? 'tb-btn-play' : 'tb-btn-settings'}">${s.vibration ? 'ON' : 'OFF'}</button>
+        </div>
+        <div class="tb-setting-row">
+          <div>
+            <strong>Google AdMob Status (${diag.environment})</strong>
+            <p>SDK: ${diag.sdk} · Banner: ${diag.banner} · Rewarded: ${diag.rewarded} · App Open: ${diag.appOpen}</p>
+          </div>
+          <div class="tb-setting-actions">
+            ${showPrivacyBtn ? '<button id="btn-ad-privacy" class="tb-btn tb-btn-settings">PRIVACY</button>' : ''}
+            ${isNative ? '<button id="btn-retry-ads" class="tb-btn tb-btn-garage">RETRY ADS</button>' : ''}
+          </div>
         </div>
         <div class="tb-setting-row">
           <div>
@@ -1296,6 +1345,16 @@ export class GameUI {
       s.vibration = !s.vibration;
       this.audio.applySettings(s);
       persistSaveData(this.saveData);
+      this.renderSettings();
+    });
+    this.q('#btn-ad-privacy')?.addEventListener('click', async () => {
+      const res = await ads.showPrivacyOptionsForm();
+      if (!res.ok) this.showToast(res.reason || 'Privacy form unavailable.');
+      this.renderSettings();
+    });
+    this.q('#btn-retry-ads')?.addEventListener('click', async () => {
+      this.showToast('Retrying AdMob initialization & ad requests...');
+      await ads.retryAllAds();
       this.renderSettings();
     });
     this.q('#btn-open-apk-guide').addEventListener('click', () => {
@@ -1442,6 +1501,23 @@ export class GameUI {
       <div><span>Time Survived</span><strong>${Math.round(result.timeElapsed)}s</strong></div>
       <div><span>Damage Dealt</span><strong>${result.damageDealt}</strong></div>
     `;
+    if (
+      result?.canRevive &&
+      ads.isNativeEnvironment() &&
+      ads.isOnline() &&
+      !ads.rewardedLoaded &&
+      !ads.isRewardedLoading()
+    ) {
+      ads
+        .ensureInitialized()
+        .then((ok) => {
+          if (ok && !ads.rewardedLoaded && !ads.isRewardedLoading()) {
+            return ads.preloadRewarded();
+          }
+          return false;
+        })
+        .catch(() => {});
+    }
     this.refreshReviveModalState(result);
   }
 
@@ -1462,7 +1538,7 @@ export class GameUI {
       return;
     }
 
-    if (!ads.hasNativeSdk()) {
+    if (!ads.isNativeEnvironment()) {
       reviveBtn.classList.add('hidden');
       note.textContent = 'Rewarded revive is active in the Android APK build.';
       return;
@@ -1473,6 +1549,16 @@ export class GameUI {
       reviveBtn.disabled = true;
       reviveBtn.innerHTML = '<span class="tb-spinner" aria-hidden="true"></span> LOADING AD...';
       note.textContent = 'Loading rewarded video ad...';
+    } else if (!ads.initialized || !ads.nativeAvailable) {
+      reviveBtn.disabled = false;
+      reviveBtn.textContent = 'WATCH AD TO REVIVE';
+      note.textContent = ads.lastInitError
+        ? `AdMob SDK Error: ${ads.lastInitError.userMessage} Tap to retry.`
+        : 'Initializing AdMob SDK... Tap to retry.';
+    } else if (!ads.rewardedLoaded && ads.lastRewardedError) {
+      reviveBtn.disabled = false;
+      reviveBtn.textContent = 'RETRY AD TO REVIVE';
+      note.textContent = `${ads.lastRewardedError.userMessage} Tap to try again.`;
     } else {
       reviveBtn.disabled = false;
       reviveBtn.textContent = 'WATCH AD TO REVIVE';
@@ -1494,7 +1580,7 @@ export class GameUI {
       const res = await ads.showRewardedAd('revive');
       if (!res || res.rewarded !== true) {
         this.q('#gameover-ad-note').textContent = res?.reason || 'Ad not available. No revive granted.';
-        btn.classList.add('hidden');
+        this.refreshReviveModalState(this.lastMissionResult);
         return;
       }
       this.lastMissionResult.canRevive = false;
@@ -1505,6 +1591,9 @@ export class GameUI {
       this.engine.revivePlayer();
     } finally {
       this.adClaimLock = false;
+      if (!this.q('#modal-gameover')?.classList.contains('hidden')) {
+        this.refreshReviveModalState(this.lastMissionResult);
+      }
     }
   }
 
